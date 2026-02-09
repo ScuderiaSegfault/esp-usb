@@ -96,8 +96,8 @@ TEST_CASE("dconn_detection", "[esp_tinyusb][dconn]")
 #if SIMULATED_VBUS_SIGNAL
     // Enable output path for VBUS GPIO so we can manually control the VBUS signal
     // Input path is already enabled by the TinyUSB driver
-    gpio_set_level(VBUS_GPIO_NUM, 0);
-    gpio_output_enable(VBUS_GPIO_NUM);
+    gpio_set_level(VBUS_GPIO_NUM, 1);
+    gpio_set_direction(VBUS_GPIO_NUM, GPIO_MODE_INPUT_OUTPUT); // gpio_output_enable() is not available in older idf versions
 
     for (unsigned int i = 0; i < DEVICE_DETACH_TEST_ROUNDS; i++) {
         gpio_set_level(VBUS_GPIO_NUM, 1);
