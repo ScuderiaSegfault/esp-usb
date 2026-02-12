@@ -14,8 +14,6 @@
 extern "C" {
 #endif
 
-struct typec_port;
-
 /**
  * @brief Opaque handle for a Type-C port (core-owned).
  */
@@ -33,7 +31,7 @@ typedef enum {
 typedef struct {
     bool     attached;    /**< True when exactly one CC detects Rp */
     bool     cc2_active;  /**< True if CC2 is the active/connected CC */
-    uint32_t rp_cur_ma;   /**< 0 / 500 / 1500 / 3000 (mA) */
+    uint32_t rp_current_ma;   /**< Advertised/detected Rp current in mA (0 if unknown). */
     bool     vbus_ok;     /**< True if VBUSOK is asserted */
     typec_tog_result_t tog_result; /**< Result from toggle engine (if any) */
 } typec_cc_status_t;
@@ -54,13 +52,13 @@ typedef enum {
  * @brief Backend operations for a Type-C port controller.
  */
 typedef struct typec_port_backend {
-    esp_err_t (*init)(void *dev, const usb_tcpm_port_config_t *cfg); /**< Initialize backend. */
-    esp_err_t (*deinit)(void *dev); /**< Deinitialize backend (free dev). */
-    esp_err_t (*set_role)(void *dev, usb_tcpm_power_role_t role); /**< Set power role. */
-    esp_err_t (*service_irq)(void *dev, typec_evt_mask_t *events); /**< Service IRQ and return events. */
-    esp_err_t (*get_status)(void *dev, typec_cc_status_t *st); /**< Read CC/VBUS status snapshot. */
-    esp_err_t (*commit_attach)(void *dev, bool cc2_active, bool is_source); /**< Commit orientation/role after attach. */
-    esp_err_t (*get_irq_gpio)(void *dev, gpio_num_t *gpio_num); /**< Return IRQ GPIO number. */
+    esp_err_t (*init)(void *device, const usb_tcpm_port_config_t *cfg); /**< Initialize backend. */
+    esp_err_t (*deinit)(void *device); /**< Deinitialize backend (free device). */
+    esp_err_t (*set_role)(void *device, usb_tcpm_power_role_t role); /**< Set power role. */
+    esp_err_t (*service_irq)(void *device, typec_evt_mask_t *events); /**< Service IRQ and return events. */
+    esp_err_t (*get_status)(void *device, typec_cc_status_t *status); /**< Read CC/VBUS status snapshot. */
+    esp_err_t (*commit_attach)(void *device, bool cc2_active, bool is_source); /**< Commit orientation/role after attach. */
+    esp_err_t (*get_irq_gpio)(void *device, gpio_num_t *gpio_num); /**< Return IRQ GPIO number. */
 } typec_port_backend_t;
 
 /**
@@ -76,6 +74,7 @@ typedef struct typec_port_backend {
  * @return
  *      - ESP_OK on success
  *      - ESP_ERR_INVALID_ARG if any argument is NULL
+ *      - ESP_ERR_INVALID_STATE if usb_tcpm_install() has not been called
  *      - ESP_ERR_NO_MEM if allocation fails
  *      - Other error codes from backend/core initialization
  */
@@ -83,16 +82,6 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
                          void *backend_ctx,
                          const usb_tcpm_port_config_t *port_cfg,
                          typec_port_handle_t *out);
-
-/**
- * @brief Destroy a Type-C port instance and free resources.
- *
- * @param[in] port_hdl Port handle to destroy.
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if port_hdl is NULL
- */
-esp_err_t typec_port_delete(typec_port_handle_t port_hdl);
 
 #ifdef __cplusplus
 }

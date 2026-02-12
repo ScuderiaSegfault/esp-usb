@@ -4,20 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <string.h>
 #include <stdlib.h>
-
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/semphr.h"
+#include <string.h>
 
 #include "esp_check.h"
 #include "esp_log.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
 #include "usb/usb_tcpm.h"
 #include "usb_tcpm_backend.h"
 
-#define TAG "usb_tcpm"
+static const char *TAG = "usb_tcpm";
 
 /* Define the event base */
 ESP_EVENT_DEFINE_BASE(USB_TCPM_EVENT);
@@ -27,49 +27,91 @@ ESP_EVENT_DEFINE_BASE(USB_TCPM_EVENT);
  * @brief Per-port runtime context.
  */
 typedef struct typec_port {
-    void *backend_ctx; /**< Backend device handle. */
-    const typec_port_backend_t *backend; /**< Backend operations. */
-    gpio_num_t gpio_int; /**< INT GPIO (active-low). */
-    TaskHandle_t task; /**< Type-C task handle. */
-    StaticSemaphore_t status_lock_storage; /**< Storage for status lock. */
-    SemaphoreHandle_t status_lock; /**< Protects status snapshot fields. */
-    bool attached; /**< True if attached. */
-    bool cc2_active; /**< True if CC2 is active. */
-    uint32_t rp_ma; /**< Advertised/observed Rp current in mA. */
-    bool vbus_logged; /**< True once a VBUS event has been logged. */
-    bool pending_attach; /**< True while waiting for VBUS after commit. */
-    bool pending_attach_from_drp; /**< True if pending attach originated from DRP. */
-    usb_tcpm_power_role_t role; /**< Current power role. */
-    usb_tcpm_power_role_t policy_role; /**< Policy role for fallback decisions. */
-    usb_tcpm_port_config_t cfg; /**< Configuration snapshot. */
+    struct {
+        struct typec_port *next; /**< Next port in global list. */
+        bool irq_pending; /**< IRQ pending for shared worker. */
+        bool irq_processing; /**< Shared worker is processing this port. */
+        bool deleting; /**< Port is being deleted. */
+    } dynamic; /**< Fields protected by s_lock. */
+
+    struct {
+        bool attached; /**< True if attached. */
+        bool cc2_active; /**< True if CC2 is active. */
+        uint32_t rp_current_ma; /**< Advertised/observed Rp current in mA. */
+        usb_tcpm_power_role_t role; /**< Current power role. */
+    } mux_protected; /**< Fields protected by status_lock. */
+
+    struct {
+        bool pending_attach; /**< True while waiting for VBUS after commit. */
+    } single_thread; /**< Accessed by shared worker task. */
+
+    struct {
+        usb_tcpm_power_role_t policy_role; /**< Policy role for fallback decisions. */
+        void *backend_ctx; /**< Backend device handle. */
+        const typec_port_backend_t *backend; /**< Backend operations. */
+        gpio_num_t gpio_int; /**< INT GPIO (active-low). */
+        usb_tcpm_port_config_t cfg; /**< Configuration snapshot. */
+    } constant; /**< Initialized during create, then treated as read-only. */
+
+    struct {
+        StaticSemaphore_t status_lock_storage; /**< Storage for status lock. */
+        SemaphoreHandle_t status_lock; /**< Protects status snapshot fields. */
+    } locks;
 } typec_port_t;
 
+#define USB_TCPM_TASK_STACK_DEFAULT (4096)
+#define USB_TCPM_TASK_PRIO_DEFAULT  (tskIDLE_PRIORITY + 2)
+
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static typec_port_t *s_ports;
+static TaskHandle_t s_task;
+
+static void usb_tcpm_task(void *arg);
+
+static void usb_tcpm_port_list_add(typec_port_t *ctx)
+{
+    portENTER_CRITICAL(&s_lock);
+    ctx->dynamic.next = s_ports;
+    s_ports = ctx;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void usb_tcpm_port_list_remove(typec_port_t *ctx)
+{
+    portENTER_CRITICAL(&s_lock);
+    typec_port_t **pp = &s_ports;
+    while (*pp && *pp != ctx) {
+        pp = &(*pp)->dynamic.next;
+    }
+    if (*pp == ctx) {
+        *pp = ctx->dynamic.next;
+    }
+    ctx->dynamic.next = NULL;
+    portEXIT_CRITICAL(&s_lock);
+}
+
 #define USB_TCPM_STATUS_LOCK(ctx) do { \
-    if ((ctx)->status_lock) { \
-        (void)xSemaphoreTake((ctx)->status_lock, portMAX_DELAY); \
-    } \
+    (void)xSemaphoreTake((ctx)->locks.status_lock, portMAX_DELAY); \
 } while (0)
 #define USB_TCPM_STATUS_UNLOCK(ctx) do { \
-    if ((ctx)->status_lock) { \
-        (void)xSemaphoreGive((ctx)->status_lock); \
-    } \
+    (void)xSemaphoreGive((ctx)->locks.status_lock); \
 } while (0)
 
 /* ---------- Tiny helpers ---------- */
-static inline void usb_tcpm_emit_attached(typec_port_t *ctx)
+static inline void usb_tcpm_emit_attached(const typec_port_t *ctx)
 {
     usb_tcpm_evt_attached_t evt = {
         .port       = (usb_tcpm_port_handle_t)ctx,
-        .cc2_active = ctx->cc2_active,
-        .rp_cur_ma  = ctx->rp_ma,
+        .cc2_active = ctx->mux_protected.cc2_active,
+        .rp_current_ma = ctx->mux_protected.rp_current_ma,
     };
     usb_tcpm_event_id_t event_id;
-    if (ctx->role == USB_TCPM_PWR_SOURCE) {
+    if (ctx->mux_protected.role == USB_TCPM_PWR_SOURCE) {
         event_id = USB_TCPM_EVENT_SOURCE_ATTACHED;
-    } else if (ctx->role == USB_TCPM_PWR_SINK) {
+    } else if (ctx->mux_protected.role == USB_TCPM_PWR_SINK) {
         event_id = USB_TCPM_EVENT_SINK_ATTACHED;
     } else {
-        ESP_LOGW(TAG, "Attached event with non-source/sink role=%d", (int)ctx->role);
+        ESP_LOGW(TAG, "Attached event with non-source/sink role=%d", (int)ctx->mux_protected.role);
         return;
     }
 
@@ -84,64 +126,113 @@ static inline void usb_tcpm_emit_attached(typec_port_t *ctx)
     }
 }
 
-static inline void usb_tcpm_emit_detached(typec_port_t *ctx)
+static inline void usb_tcpm_emit_detached(const typec_port_t *ctx)
 {
-    (void)ctx; // if you don't yet have a payload
-
+    usb_tcpm_evt_detached_t evt = {
+        .port = (usb_tcpm_port_handle_t)ctx,
+    };
     usb_tcpm_event_id_t event_id;
-    if (ctx->role == USB_TCPM_PWR_SOURCE) {
+    if (ctx->mux_protected.role == USB_TCPM_PWR_SOURCE) {
         event_id = USB_TCPM_EVENT_SOURCE_DETACHED;
-    } else if (ctx->role == USB_TCPM_PWR_SINK) {
+    } else if (ctx->mux_protected.role == USB_TCPM_PWR_SINK) {
         event_id = USB_TCPM_EVENT_SINK_DETACHED;
     } else {
-        ESP_LOGW(TAG, "Detached event with non-source/sink role=%d", (int)ctx->role);
+        ESP_LOGW(TAG, "Detached event with non-source/sink role=%d", (int)ctx->mux_protected.role);
         return;
     }
 
     esp_err_t err = esp_event_post(
                         USB_TCPM_EVENT,
                         event_id,
-                        NULL,
-                        0,
+                        &evt,
+                        sizeof(evt),
                         portMAX_DELAY);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to post typec DETACHED event: %s", esp_err_to_name(err));
     }
 }
 
-static inline void usb_tcpm_set_vbus_source(typec_port_t *ctx, bool enable)
+static inline void usb_tcpm_set_vbus_source(const typec_port_t *ctx, bool enable)
 {
-    if (ctx->cfg.src_vbus_gpio != GPIO_NUM_NC) {
-        gpio_set_level(ctx->cfg.src_vbus_gpio, enable); // active-high
+    if (ctx->constant.cfg.src_vbus_gpio != GPIO_NUM_NC) {
+        gpio_set_level(ctx->constant.cfg.src_vbus_gpio, enable); // active-high
     }
-    if (ctx->cfg.src_vbus_gpio_n != GPIO_NUM_NC) {
-        gpio_set_level(ctx->cfg.src_vbus_gpio_n, !enable); // active-low
+    if (ctx->constant.cfg.src_vbus_gpio_n != GPIO_NUM_NC) {
+        gpio_set_level(ctx->constant.cfg.src_vbus_gpio_n, !enable); // active-low
     }
     ESP_LOGD(TAG, "VBUS=%d", enable);
 }
 
+static inline void usb_tcpm_set_attach_snapshot(typec_port_t *ctx, bool attached, bool cc2_active, uint32_t rp_current_ma)
+{
+    USB_TCPM_STATUS_LOCK(ctx);
+    ctx->mux_protected.attached = attached;
+    ctx->mux_protected.cc2_active = cc2_active;
+    ctx->mux_protected.rp_current_ma = rp_current_ma;
+    USB_TCPM_STATUS_UNLOCK(ctx);
+}
+
+static inline void usb_tcpm_clear_pending_attach_state(typec_port_t *ctx)
+{
+    ctx->single_thread.pending_attach = false;
+}
+
+static inline void usb_tcpm_set_sink_pending_attach(typec_port_t *ctx,
+                                                    const typec_cc_status_t *status)
+{
+    ctx->single_thread.pending_attach = true;
+
+    USB_TCPM_STATUS_LOCK(ctx);
+    ctx->mux_protected.cc2_active = status->cc2_active;
+    ctx->mux_protected.rp_current_ma = status->rp_current_ma;
+    USB_TCPM_STATUS_UNLOCK(ctx);
+}
+
+static inline void usb_tcpm_rearm_after_detach(typec_port_t *ctx, usb_tcpm_power_role_t rearm_role)
+{
+    if (ctx->constant.policy_role == USB_TCPM_PWR_DRP) {
+        esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, USB_TCPM_PWR_DRP);
+        if (err == ESP_OK) {
+            USB_TCPM_STATUS_LOCK(ctx);
+            ctx->mux_protected.role = USB_TCPM_PWR_DRP;
+            USB_TCPM_STATUS_UNLOCK(ctx);
+        } else {
+            ESP_LOGE(TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, rearm_role);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set_role(%d rearm) failed: %s", (int)rearm_role, esp_err_to_name(err));
+    }
+}
+
+/* Locking note:
+ * usb_tcpm_handle_events() runs only in the shared worker task context.
+ * Lock-free reads of mux_protected fields are intentional in this function.
+ * status_lock is still used for updates that must stay coherent for cross-task
+ * readers (e.g. usb_tcpm_get_status()).
+ */
 static void usb_tcpm_handle_events(typec_port_t *ctx, typec_evt_mask_t ev)
 {
     if (!(ev & (TYPEC_EVT_TOG | TYPEC_EVT_CC | TYPEC_EVT_VBUS))) {
         return;
     }
 
-    if (ctx->role == USB_TCPM_PWR_DRP) {
+    if (ctx->mux_protected.role == USB_TCPM_PWR_DRP) {
         if (!(ev & TYPEC_EVT_TOG)) {
             return;
         }
 
-        typec_cc_status_t st = {0};
-        esp_err_t st_err = ctx->backend->get_status(ctx->backend_ctx, &st);
-        if (st_err != ESP_OK) {
-            ESP_LOGE(TAG, "get_status (DRP) failed: %s", esp_err_to_name(st_err));
-            return;
-        }
+        typec_cc_status_t status = {0};
+        ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->get_status(ctx->constant.backend_ctx, &status),
+                                 TAG, "get_status (DRP) failed");
 
         usb_tcpm_power_role_t next_role = USB_TCPM_PWR_DRP;
-        if (st.tog_result == TYPEC_TOG_RESULT_SRC) {
+        if (status.tog_result == TYPEC_TOG_RESULT_SRC) {
             next_role = USB_TCPM_PWR_SOURCE;
-        } else if (st.tog_result == TYPEC_TOG_RESULT_SNK) {
+        } else if (status.tog_result == TYPEC_TOG_RESULT_SNK) {
             next_role = USB_TCPM_PWR_SINK;
         } else {
             return;
@@ -151,154 +242,84 @@ static void usb_tcpm_handle_events(typec_port_t *ctx, typec_evt_mask_t ev)
             usb_tcpm_set_vbus_source(ctx, false);
         }
 
-        esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, next_role);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "set_role(%d) failed: %s", (int)next_role, esp_err_to_name(err));
-            return;
-        }
+        ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->set_role(ctx->constant.backend_ctx, next_role),
+                                 TAG, "set_role(%d) failed", (int)next_role);
 
         USB_TCPM_STATUS_LOCK(ctx);
-        ctx->role = next_role;
-        ctx->attached = false;
-        ctx->cc2_active = false;
-        ctx->rp_ma = 0;
+        ctx->mux_protected.role = next_role;
+        ctx->mux_protected.attached = false;
+        ctx->mux_protected.cc2_active = false;
+        ctx->mux_protected.rp_current_ma = 0;
         USB_TCPM_STATUS_UNLOCK(ctx);
-        ctx->vbus_logged = false;
-        ctx->pending_attach = false;
-        ctx->pending_attach_from_drp = false;
+        usb_tcpm_clear_pending_attach_state(ctx);
 
         if (next_role == USB_TCPM_PWR_SOURCE) {
-            if (ctx->backend->commit_attach) {
-                esp_err_t c_err = ctx->backend->commit_attach(ctx->backend_ctx, st.cc2_active, true);
-                if (c_err != ESP_OK) {
-                    ESP_LOGE(TAG, "commit_attach failed: %s", esp_err_to_name(c_err));
-                    return;
-                }
+            if (ctx->constant.backend->commit_attach) {
+                ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->commit_attach(ctx->constant.backend_ctx,
+                                                                              status.cc2_active, true),
+                                         TAG, "commit_attach failed");
             }
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->attached   = true;
-            ctx->cc2_active = st.cc2_active;
-            ctx->rp_ma      = st.rp_cur_ma;
-            USB_TCPM_STATUS_UNLOCK(ctx);
+            usb_tcpm_set_attach_snapshot(ctx, true, status.cc2_active, status.rp_current_ma);
 
             usb_tcpm_set_vbus_source(ctx, true);
-            if (ev & TYPEC_EVT_VBUS) {
-                ctx->vbus_logged = true;
-            }
             usb_tcpm_emit_attached(ctx);
             return;
         }
 
-        if (next_role == USB_TCPM_PWR_SINK) {
-            if (ctx->backend->commit_attach) {
-                esp_err_t c_err = ctx->backend->commit_attach(ctx->backend_ctx, st.cc2_active, false);
-                if (c_err != ESP_OK) {
-                    ESP_LOGE(TAG, "commit_attach failed: %s", esp_err_to_name(c_err));
-                    return;
-                }
-            }
-            ctx->pending_attach = true;
-            ctx->pending_attach_from_drp = true;
-            ctx->vbus_logged = false;
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->cc2_active = st.cc2_active;
-            ctx->rp_ma = st.rp_cur_ma;
-            USB_TCPM_STATUS_UNLOCK(ctx);
-            if (ev & TYPEC_EVT_VBUS) {
-                ctx->vbus_logged = true;
-            }
-            return;
+        if (ctx->constant.backend->commit_attach) {
+            ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->commit_attach(ctx->constant.backend_ctx,
+                                                                          status.cc2_active, false),
+                                     TAG, "commit_attach failed");
         }
+        usb_tcpm_set_sink_pending_attach(ctx, &status);
         return;
     }
 
-    if (ctx->role == USB_TCPM_PWR_SOURCE) {
-        if (!ctx->attached) {
-            if (!(ev & TYPEC_EVT_TOG)) {
-                return;
-            }
-        } else {
-            if (!(ev & TYPEC_EVT_CC)) {
-                return;
-            }
-        }
-
-        typec_cc_status_t st = {0};
-        esp_err_t st_err = ctx->backend->get_status(ctx->backend_ctx, &st);
-        if (st_err != ESP_OK) {
-            ESP_LOGE(TAG, "get_status (SRC) failed: %s", esp_err_to_name(st_err));
+    if (ctx->mux_protected.role == USB_TCPM_PWR_SOURCE) {
+        bool attached = ctx->mux_protected.attached;
+        typec_evt_mask_t required_ev = attached ? TYPEC_EVT_CC : TYPEC_EVT_TOG;
+        if (!(ev & required_ev)) {
             return;
         }
 
-        if (!ctx->attached) {
-            if (st.tog_result != TYPEC_TOG_RESULT_SRC) {
+        typec_cc_status_t status = {0};
+        ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->get_status(ctx->constant.backend_ctx, &status),
+                                 TAG, "get_status (SRC) failed");
+
+        if (!attached) {
+            if (status.tog_result != TYPEC_TOG_RESULT_SRC) {
                 return;
             }
 
-            if (ctx->backend->commit_attach) {
-                esp_err_t c_err = ctx->backend->commit_attach(ctx->backend_ctx, st.cc2_active, true);
-                if (c_err != ESP_OK) {
-                    ESP_LOGE(TAG, "commit_attach failed: %s", esp_err_to_name(c_err));
-                    return;
-                }
+            if (ctx->constant.backend->commit_attach) {
+                ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->commit_attach(ctx->constant.backend_ctx,
+                                                                              status.cc2_active, true),
+                                         TAG, "commit_attach failed");
             }
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->attached   = true;
-            ctx->cc2_active = st.cc2_active;
-            ctx->rp_ma      = st.rp_cur_ma;
-            USB_TCPM_STATUS_UNLOCK(ctx);
-            ctx->vbus_logged = false;
-            ctx->pending_attach = false;
-            ctx->pending_attach_from_drp = false;
+            usb_tcpm_set_attach_snapshot(ctx, true, status.cc2_active, status.rp_current_ma);
+            usb_tcpm_clear_pending_attach_state(ctx);
 
             usb_tcpm_set_vbus_source(ctx, true);
-            if (ev & TYPEC_EVT_VBUS) {
-                ctx->vbus_logged = true;
-            }
             usb_tcpm_emit_attached(ctx);
             return;
         }
 
-        if ((ev & TYPEC_EVT_VBUS) && !ctx->vbus_logged) {
-            ctx->vbus_logged = true;
-        }
-
-        if (st.attached) {
+        if (status.attached) {
             return;
         }
 
-        USB_TCPM_STATUS_LOCK(ctx);
-        ctx->attached = false;
-        ctx->cc2_active = false;
-        ctx->rp_ma = 0;
-        USB_TCPM_STATUS_UNLOCK(ctx);
-        ctx->vbus_logged = false;
-        ctx->pending_attach = false;
-        ctx->pending_attach_from_drp = false;
+        usb_tcpm_set_attach_snapshot(ctx, false, false, 0);
+        usb_tcpm_clear_pending_attach_state(ctx);
 
         usb_tcpm_set_vbus_source(ctx, false);
         usb_tcpm_emit_detached(ctx);
 
-        if (ctx->policy_role == USB_TCPM_PWR_DRP) {
-            esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, USB_TCPM_PWR_DRP);
-            if (err == ESP_OK) {
-                USB_TCPM_STATUS_LOCK(ctx);
-                ctx->role = USB_TCPM_PWR_DRP;
-                USB_TCPM_STATUS_UNLOCK(ctx);
-            } else {
-                ESP_LOGE(TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
-            }
-        } else {
-            esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, USB_TCPM_PWR_SOURCE);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "set_role(SRC rearm) failed: %s", esp_err_to_name(err));
-            }
-        }
+        usb_tcpm_rearm_after_detach(ctx, USB_TCPM_PWR_SOURCE);
         return;
     }
 
-    if (ctx->role == USB_TCPM_PWR_SINK) {
-        if (ctx->pending_attach) {
+    if (ctx->mux_protected.role == USB_TCPM_PWR_SINK) {
+        if (ctx->single_thread.pending_attach) {
             /* After commit_attach() we disable TOGGLE, so TOGSS is no longer meaningful here.
              * While pending_attach, only VBUS (and optionally CC) matters.
              */
@@ -306,133 +327,70 @@ static void usb_tcpm_handle_events(typec_port_t *ctx, typec_evt_mask_t ev)
                 return;
             }
 
-            typec_cc_status_t st = {0};
-            esp_err_t st_err = ctx->backend->get_status(ctx->backend_ctx, &st);
-            if (st_err != ESP_OK) {
-                ESP_LOGE(TAG, "get_status (SNK pending) failed: %s", esp_err_to_name(st_err));
-                return;
-            }
+            typec_cc_status_t status = {0};
+            ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->get_status(ctx->constant.backend_ctx, &status),
+                                     TAG, "get_status (SNK pending) failed");
 
             /* Optional cancel: if CC clearly disappeared while waiting for VBUS. */
-            if ((ev & TYPEC_EVT_CC) && (st.rp_cur_ma == 0)) {
-                ctx->pending_attach = false;
-                ctx->pending_attach_from_drp = false;
-                ctx->vbus_logged = false;
-                // Re-arm toggle after commit_attach() disabled it.
-                esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, USB_TCPM_PWR_SINK);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "set_role(SNK rearm) failed: %s", esp_err_to_name(err));
-                } else {
-                    USB_TCPM_STATUS_LOCK(ctx);
-                    ctx->role = USB_TCPM_PWR_SINK;
-                    USB_TCPM_STATUS_UNLOCK(ctx);
-                }
+            if ((ev & TYPEC_EVT_CC) && (status.rp_current_ma == 0)) {
+                usb_tcpm_clear_pending_attach_state(ctx);
+                usb_tcpm_rearm_after_detach(ctx, USB_TCPM_PWR_SINK);
                 return;
             }
 
-            if (!st.vbus_ok) {
-                if ((ev & TYPEC_EVT_VBUS) && !ctx->vbus_logged) {
-                    ctx->vbus_logged = true;
-                }
+            if (!status.vbus_ok) {
                 return;
             }
 
             /* VBUS is present => now we are really attached as Sink. */
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->attached = true;
-            ctx->rp_ma = st.rp_cur_ma;
-            USB_TCPM_STATUS_UNLOCK(ctx);
-            ctx->pending_attach = false;
-            ctx->pending_attach_from_drp = false;
+            usb_tcpm_set_attach_snapshot(ctx, true, ctx->mux_protected.cc2_active, status.rp_current_ma);
+            usb_tcpm_clear_pending_attach_state(ctx);
             usb_tcpm_emit_attached(ctx);
             return;
         }
 
-        if (!ctx->attached) {
-            if (!(ev & TYPEC_EVT_TOG)) {
-                return;
-            }
-        } else {
-            /* While attached, process VBUS for detach; CC can be used to track rp_ma updates. */
-            if (!(ev & (TYPEC_EVT_VBUS | TYPEC_EVT_CC))) {
-                return;
-            }
-        }
-
-        typec_cc_status_t st = {0};
-        esp_err_t st_err = ctx->backend->get_status(ctx->backend_ctx, &st);
-        if (st_err != ESP_OK) {
-            ESP_LOGE(TAG, "get_status (SNK) failed: %s", esp_err_to_name(st_err));
+        bool attached = ctx->mux_protected.attached;
+        /* While attached, process VBUS for detach; CC can be used to track rp_current_ma updates. */
+        typec_evt_mask_t required_ev = attached ? (TYPEC_EVT_VBUS | TYPEC_EVT_CC) : TYPEC_EVT_TOG;
+        if (!(ev & required_ev)) {
             return;
         }
 
-        if (!ctx->attached) {
-            if (st.tog_result != TYPEC_TOG_RESULT_SNK) {
+        typec_cc_status_t status = {0};
+        ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->get_status(ctx->constant.backend_ctx, &status),
+                                 TAG, "get_status (SNK) failed");
+
+        if (!attached) {
+            if (status.tog_result != TYPEC_TOG_RESULT_SNK) {
                 return;
             }
 
             /* Commit orientation now (disable toggle + route measurement to active CC). */
-            if (ctx->backend->commit_attach) {
-                esp_err_t c_err = ctx->backend->commit_attach(ctx->backend_ctx, st.cc2_active, false);
-                if (c_err != ESP_OK) {
-                    ESP_LOGE(TAG, "commit_attach (SNK) failed: %s", esp_err_to_name(c_err));
-                    return;
-                }
+            if (ctx->constant.backend->commit_attach) {
+                ESP_RETURN_VOID_ON_ERROR(ctx->constant.backend->commit_attach(ctx->constant.backend_ctx,
+                                                                              status.cc2_active, false),
+                                         TAG, "commit_attach (SNK) failed");
             }
-            ctx->pending_attach = true;
-            ctx->pending_attach_from_drp = false;
-            ctx->vbus_logged = false;
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->cc2_active = st.cc2_active;
-            ctx->rp_ma = st.rp_cur_ma;
-            USB_TCPM_STATUS_UNLOCK(ctx);
-            if (ev & TYPEC_EVT_VBUS) {
-                ctx->vbus_logged = true;
-            }
+            usb_tcpm_set_sink_pending_attach(ctx, &status);
             return;
-        }
-
-        /* Attached: detach based on VBUSOK drop. */
-        if ((ev & TYPEC_EVT_VBUS) && !ctx->vbus_logged) {
-            ctx->vbus_logged = true;
         }
 
         /* Optional: keep updating allowed current while attached. */
         if (ev & TYPEC_EVT_CC) {
             USB_TCPM_STATUS_LOCK(ctx);
-            ctx->rp_ma = st.rp_cur_ma;
+            ctx->mux_protected.rp_current_ma = status.rp_current_ma;
             USB_TCPM_STATUS_UNLOCK(ctx);
         }
 
-        if (st.vbus_ok) {
+        if (status.vbus_ok) {
             return;
         }
 
-        USB_TCPM_STATUS_LOCK(ctx);
-        ctx->attached = false;
-        ctx->cc2_active = false;
-        ctx->rp_ma = 0;
-        USB_TCPM_STATUS_UNLOCK(ctx);
-        ctx->vbus_logged = false;
-        ctx->pending_attach = false;
-        ctx->pending_attach_from_drp = false;
+        usb_tcpm_set_attach_snapshot(ctx, false, false, 0);
+        usb_tcpm_clear_pending_attach_state(ctx);
         usb_tcpm_emit_detached(ctx);
 
-        if (ctx->policy_role == USB_TCPM_PWR_DRP) {
-            esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, USB_TCPM_PWR_DRP);
-            if (err == ESP_OK) {
-                USB_TCPM_STATUS_LOCK(ctx);
-                ctx->role = USB_TCPM_PWR_DRP;
-                USB_TCPM_STATUS_UNLOCK(ctx);
-            } else {
-                ESP_LOGE(TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
-            }
-        } else {
-            esp_err_t err = ctx->backend->set_role(ctx->backend_ctx, USB_TCPM_PWR_SINK);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "set_role(SNK rearm) failed: %s", esp_err_to_name(err));
-            }
-        }
+        usb_tcpm_rearm_after_detach(ctx, USB_TCPM_PWR_SINK);
     }
 }
 
@@ -441,9 +399,22 @@ static void IRAM_ATTR usb_tcpm_gpio_isr(void *arg)
 {
     typec_port_t *ctx = (typec_port_t *)arg;
     // Gate further edges until the task drains the device
-    gpio_intr_disable(ctx->gpio_int);
+    gpio_intr_disable(ctx->constant.gpio_int);
+
     BaseType_t hp = pdFALSE;
-    vTaskNotifyGiveFromISR(ctx->task, &hp);
+    TaskHandle_t task = NULL;
+
+    portENTER_CRITICAL_ISR(&s_lock);
+    if (!ctx->dynamic.deleting) {
+        ctx->dynamic.irq_pending = true;
+        task = s_task;
+    }
+    portEXIT_CRITICAL_ISR(&s_lock);
+
+    if (task) {
+        vTaskNotifyGiveFromISR(task, &hp);
+    }
+
     if (hp) {
         portYIELD_FROM_ISR();
     }
@@ -451,35 +422,60 @@ static void IRAM_ATTR usb_tcpm_gpio_isr(void *arg)
 
 static void usb_tcpm_task(void *arg)
 {
-    typec_port_t *ctx = arg;
+    (void)arg;
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-        typec_evt_mask_t ev = 0;
+        for (;;) {
+            typec_port_t *ctx = NULL;
 
-        esp_err_t irq_err = ctx->backend->service_irq(ctx->backend_ctx, &ev);
-        if (irq_err != ESP_OK) {
-            ESP_LOGE(TAG, "service_irq failed: %s", esp_err_to_name(irq_err));
-            gpio_intr_enable(ctx->gpio_int);
-            continue;
-        }
+            portENTER_CRITICAL(&s_lock);
+            for (typec_port_t *it = s_ports; it; it = it->dynamic.next) {
+                if (it->dynamic.irq_pending && !it->dynamic.irq_processing && !it->dynamic.deleting) {
+                    it->dynamic.irq_pending = false;
+                    it->dynamic.irq_processing = true;
+                    ctx = it;
+                    break;
+                }
+            }
+            portEXIT_CRITICAL(&s_lock);
 
-        ESP_LOGD(TAG, "usb_tcpm_task: policy=%d role=%d events=0x%02x attached=%d",
-                 ctx->policy_role, ctx->role, ev, ctx->attached);
-        usb_tcpm_handle_events(ctx, ev);
+            if (!ctx) {
+                break;
+            }
 
-        /* Handle rare stuck-low INT: drain and process any new events */
-        if (gpio_get_level(ctx->gpio_int) == 0) {
-            vTaskDelay(pdMS_TO_TICKS(1));
-            typec_evt_mask_t ev2 = 0;
-            if (ctx->backend->service_irq(ctx->backend_ctx, &ev2) == ESP_OK && ev2) {
-                ESP_LOGD(TAG, "usb_tcpm_task: extra events=0x%02x attached=%d", ev2, ctx->attached);
-                usb_tcpm_handle_events(ctx, ev2);
+            typec_evt_mask_t ev = 0;
+
+            esp_err_t irq_err = ctx->constant.backend->service_irq(ctx->constant.backend_ctx, &ev);
+            if (irq_err != ESP_OK) {
+                ESP_LOGE(TAG, "service_irq failed: %s", esp_err_to_name(irq_err));
+            } else {
+                ESP_LOGD(TAG, "usb_tcpm_task: policy=%d role=%d events=0x%02x attached=%d",
+                         ctx->constant.policy_role, ctx->mux_protected.role, ev, ctx->mux_protected.attached);
+                usb_tcpm_handle_events(ctx, ev);
+
+                /* Handle rare stuck-low INT: drain and process any new events */
+                if (gpio_get_level(ctx->constant.gpio_int) == 0) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                    typec_evt_mask_t ev2 = 0;
+                    if (ctx->constant.backend->service_irq(ctx->constant.backend_ctx, &ev2) == ESP_OK && ev2) {
+                        ESP_LOGD(TAG, "usb_tcpm_task: extra events=0x%02x attached=%d", ev2, ctx->mux_protected.attached);
+                        usb_tcpm_handle_events(ctx, ev2);
+                    }
+                }
+            }
+
+            bool deleting = false;
+            portENTER_CRITICAL(&s_lock);
+            deleting = ctx->dynamic.deleting;
+            ctx->dynamic.irq_processing = false;
+            portEXIT_CRITICAL(&s_lock);
+
+            if (!deleting) {
+                gpio_intr_enable(ctx->constant.gpio_int);
             }
         }
-
-        gpio_intr_enable(ctx->gpio_int);
     }
 }
 
@@ -487,19 +483,64 @@ static void usb_tcpm_task(void *arg)
 
 esp_err_t usb_tcpm_install(const usb_tcpm_install_config_t *config)
 {
-    (void)config;
-
     // Make sure the default event loop exists.
     esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "Failed to create default event loop: %s", esp_err_to_name(err));
         return err;
     }
+
+    portENTER_CRITICAL(&s_lock);
+    const bool already_installed = (s_task != NULL);
+    portEXIT_CRITICAL(&s_lock);
+    if (already_installed) {
+        return ESP_OK;
+    }
+
+    uint32_t stack = USB_TCPM_TASK_STACK_DEFAULT;
+    UBaseType_t prio = USB_TCPM_TASK_PRIO_DEFAULT;
+    if (config) {
+        if (config->task_stack) {
+            stack = config->task_stack;
+        }
+        if (config->task_prio) {
+            prio = (UBaseType_t)config->task_prio;
+        }
+    }
+
+    TaskHandle_t task = NULL;
+    if (xTaskCreate(usb_tcpm_task, "typec_port", stack, NULL, prio, &task) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    if (!s_task) {
+        s_task = task;
+        task = NULL;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (task) {
+        vTaskDelete(task);
+    }
+
     return ESP_OK;
 }
 
 esp_err_t usb_tcpm_uninstall(void)
 {
+    portENTER_CRITICAL(&s_lock);
+    if (s_ports != NULL) {
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGE(TAG, "Cannot uninstall while ports are active");
+        return ESP_ERR_INVALID_STATE;
+    }
+    TaskHandle_t task = s_task;
+    s_task = NULL;
+    portEXIT_CRITICAL(&s_lock);
+
+    if (task) {
+        vTaskDelete(task);
+    }
     return ESP_OK;
 }
 
@@ -509,8 +550,16 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
                          typec_port_handle_t *out)
 {
     esp_err_t ret = ESP_OK;
+    typec_port_t *ctx = NULL;
     ESP_RETURN_ON_FALSE(backend && backend_ctx && port_cfg && out,
                         ESP_ERR_INVALID_ARG, TAG, "bad args");
+    portENTER_CRITICAL(&s_lock);
+    const bool installed = (s_task != NULL);
+    portEXIT_CRITICAL(&s_lock);
+    if (!installed) {
+        ret = ESP_ERR_INVALID_STATE;
+        goto fail;
+    }
 
     usb_tcpm_rp_current_t rp = port_cfg->rp_current;
     if (rp > USB_TCPM_RP_3A0) {
@@ -518,28 +567,29 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
         rp = USB_TCPM_RP_DEFAULT;
     }
 
-    typec_port_t *ctx = (typec_port_t *)calloc(1, sizeof(*ctx));
+    ctx = (typec_port_t *)calloc(1, sizeof(*ctx));
     if (!ctx) {
         ret = ESP_ERR_NO_MEM;
         goto fail;
     }
-    ctx->status_lock = xSemaphoreCreateMutexStatic(&ctx->status_lock_storage);
-    if (!ctx->status_lock) {
+    ctx->constant.backend = backend;
+    ctx->constant.backend_ctx = backend_ctx;
+
+    ctx->locks.status_lock = xSemaphoreCreateMutexStatic(&ctx->locks.status_lock_storage);
+    if (!ctx->locks.status_lock) {
         ret = ESP_ERR_NO_MEM;
         goto fail;
     }
 
-    ctx->cfg = *port_cfg;
-    ctx->cfg.rp_current = rp;
-    ctx->backend = backend;
-    ctx->backend_ctx = backend_ctx;
-    ctx->policy_role = ctx->cfg.default_power_role;
-    ctx->role = ctx->cfg.default_power_role;
+    ctx->constant.cfg = *port_cfg;
+    ctx->constant.cfg.rp_current = rp;
+    ctx->constant.policy_role = ctx->constant.cfg.default_power_role;
+    ctx->mux_protected.role = ctx->constant.cfg.default_power_role;
 
     // Configure VBUS MOSFET GPIOs if present
-    if (ctx->cfg.src_vbus_gpio != GPIO_NUM_NC) {
+    if (ctx->constant.cfg.src_vbus_gpio != GPIO_NUM_NC) {
         const gpio_config_t io = {
-            .pin_bit_mask = 1ULL << ctx->cfg.src_vbus_gpio,
+            .pin_bit_mask = 1ULL << ctx->constant.cfg.src_vbus_gpio,
                                  .mode         = GPIO_MODE_OUTPUT,
                                  .pull_up_en   = GPIO_PULLUP_DISABLE,
                                  .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -548,11 +598,11 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
         ESP_GOTO_ON_ERROR(gpio_config(&io), fail, TAG, "src_vbus gpio_config failed");
 
         // Ensure VBUS is OFF at startup (active-high)
-        gpio_set_level(ctx->cfg.src_vbus_gpio, 0);
+        gpio_set_level(ctx->constant.cfg.src_vbus_gpio, 0);
     }
-    if (ctx->cfg.src_vbus_gpio_n != GPIO_NUM_NC) {
+    if (ctx->constant.cfg.src_vbus_gpio_n != GPIO_NUM_NC) {
         const gpio_config_t io2 = {
-            .pin_bit_mask = 1ULL << ctx->cfg.src_vbus_gpio_n,
+            .pin_bit_mask = 1ULL << ctx->constant.cfg.src_vbus_gpio_n,
                                  .mode         = GPIO_MODE_OUTPUT,
                                  .pull_up_en   = GPIO_PULLUP_DISABLE,
                                  .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -561,38 +611,38 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
         ESP_GOTO_ON_ERROR(gpio_config(&io2), fail, TAG, "src_vbus gpio_n config failed");
 
         // Ensure VBUS is OFF at startup (active-low)
-        gpio_set_level(ctx->cfg.src_vbus_gpio_n, 1);
+        gpio_set_level(ctx->constant.cfg.src_vbus_gpio_n, 1);
     }
 
-    if ((ctx->cfg.default_power_role == USB_TCPM_PWR_SOURCE ||
-            ctx->cfg.default_power_role == USB_TCPM_PWR_DRP) &&
-            ctx->cfg.src_vbus_gpio == GPIO_NUM_NC &&
-            ctx->cfg.src_vbus_gpio_n == GPIO_NUM_NC) {
+    if ((ctx->constant.cfg.default_power_role == USB_TCPM_PWR_SOURCE ||
+            ctx->constant.cfg.default_power_role == USB_TCPM_PWR_DRP) &&
+            ctx->constant.cfg.src_vbus_gpio == GPIO_NUM_NC &&
+            ctx->constant.cfg.src_vbus_gpio_n == GPIO_NUM_NC) {
         ESP_LOGW(TAG, "Source/DRP role requested but no VBUS GPIOs are set; VBUS will not be driven");
     }
 
-    if (ctx->backend->init) {
-        ESP_GOTO_ON_ERROR(ctx->backend->init(ctx->backend_ctx, &ctx->cfg),
+    if (ctx->constant.backend->init) {
+        ESP_GOTO_ON_ERROR(ctx->constant.backend->init(ctx->constant.backend_ctx, &ctx->constant.cfg),
                           fail, TAG, "backend init failed");
     }
 
     // Apply initial role from config when not default sink
-    if (ctx->cfg.default_power_role == USB_TCPM_PWR_SOURCE ||
-            ctx->cfg.default_power_role == USB_TCPM_PWR_DRP) {
-        ESP_GOTO_ON_ERROR(ctx->backend->set_role(ctx->backend_ctx, ctx->cfg.default_power_role),
+    if (ctx->constant.cfg.default_power_role == USB_TCPM_PWR_SOURCE ||
+            ctx->constant.cfg.default_power_role == USB_TCPM_PWR_DRP) {
+        ESP_GOTO_ON_ERROR(ctx->constant.backend->set_role(ctx->constant.backend_ctx, ctx->constant.cfg.default_power_role),
                           fail, TAG, "set role failed");
     }
 
-    if (!ctx->backend->get_irq_gpio) {
+    if (!ctx->constant.backend->get_irq_gpio) {
         ret = ESP_ERR_NOT_SUPPORTED;
         goto fail;
     }
-    ESP_GOTO_ON_ERROR(ctx->backend->get_irq_gpio(ctx->backend_ctx, &ctx->gpio_int),
+    ESP_GOTO_ON_ERROR(ctx->constant.backend->get_irq_gpio(ctx->constant.backend_ctx, &ctx->constant.gpio_int),
                       fail, TAG, "get irq gpio failed");
 
     // Configure INT GPIO as input with pull-up; enable interrupt later
     const gpio_config_t gc = {
-        .pin_bit_mask = 1ULL << ctx->gpio_int,
+        .pin_bit_mask = 1ULL << ctx->constant.gpio_int,
                              .mode = GPIO_MODE_INPUT,
                              .pull_up_en = GPIO_PULLUP_ENABLE,
                              .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -605,44 +655,30 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
         ret = isr_ret;
         goto fail;
     }
-    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctx->gpio_int, usb_tcpm_gpio_isr, ctx), fail, TAG, "gpio_isr_add");
-
-    // Create task
-    const uint32_t stack_words = (ctx->cfg.task_stack ? ctx->cfg.task_stack : 4096) / sizeof(StackType_t);
-    const UBaseType_t prio     = (ctx->cfg.task_prio ? ctx->cfg.task_prio : (tskIDLE_PRIORITY + 2));
-
-    BaseType_t ok = xTaskCreate(usb_tcpm_task, "typec_port", stack_words, ctx, prio, &ctx->task);
-    if (ok != pdPASS) {
-        ret = ESP_ERR_NO_MEM;
-        goto fail_isr;
-    }
+    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctx->constant.gpio_int, usb_tcpm_gpio_isr, ctx), fail, TAG, "gpio_isr_add");
 
     /* Drain any pre-existing latched causes before arming GPIO */
     typec_evt_mask_t ev = 0;
 
-    ESP_GOTO_ON_ERROR(ctx->backend->service_irq(ctx->backend_ctx, &ev), fail_isr, TAG, "prime irq");
+    ESP_GOTO_ON_ERROR(ctx->constant.backend->service_irq(ctx->constant.backend_ctx, &ev), fail_isr, TAG, "prime irq");
 
     /* Now arm the GPIO */
-    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctx->gpio_int, GPIO_INTR_LOW_LEVEL),
+    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctx->constant.gpio_int, GPIO_INTR_LOW_LEVEL),
                       fail_isr, TAG, "gpio_set_intr_type");
-    gpio_intr_enable(ctx->gpio_int);
+    usb_tcpm_port_list_add(ctx);
+    gpio_intr_enable(ctx->constant.gpio_int);
 
     *out = (typec_port_handle_t)ctx;
-    ESP_LOGI(TAG, "Type-C task started");
+    ESP_LOGI(TAG, "Type-C port started");
     return ESP_OK;
 fail_isr:
-    gpio_intr_disable(ctx->gpio_int);
-    gpio_isr_handler_remove(ctx->gpio_int);
+    gpio_intr_disable(ctx->constant.gpio_int);
+    gpio_isr_handler_remove(ctx->constant.gpio_int);
 fail:
     ESP_LOGE(TAG, "Init failed, err=%d", ret);
     if (ctx) {
-        if (ctx->task) {
-            vTaskDelete(ctx->task);
-            ctx->task = NULL;
-        }
-        if (ctx->backend_ctx && ctx->backend && ctx->backend->deinit) {
-            ctx->backend->deinit(ctx->backend_ctx);
-            ctx->backend_ctx = NULL;
+        if (ctx->constant.backend_ctx && ctx->constant.backend && ctx->constant.backend->deinit) {
+            ctx->constant.backend->deinit(ctx->constant.backend_ctx);
         }
         free(ctx);
     } else if (backend && backend->deinit) {
@@ -651,33 +687,43 @@ fail:
     return ret;
 }
 
-esp_err_t typec_port_delete(typec_port_handle_t port_hdl)
+esp_err_t usb_tcpm_port_destroy(usb_tcpm_port_handle_t port_hdl)
 {
     typec_port_t *ctx = (typec_port_t *)port_hdl;
     if (!ctx) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    gpio_intr_disable(ctx->gpio_int);
-    gpio_isr_handler_remove(ctx->gpio_int);
+    portENTER_CRITICAL(&s_lock);
+    ctx->dynamic.deleting = true;
+    ctx->dynamic.irq_pending = false;
+    portEXIT_CRITICAL(&s_lock);
 
-    if (ctx->task) {
-        vTaskDelete(ctx->task);
-        ctx->task = NULL;
+    gpio_intr_disable(ctx->constant.gpio_int);
+    gpio_isr_handler_remove(ctx->constant.gpio_int);
+
+    usb_tcpm_port_list_remove(ctx);
+
+    for (;;) {
+        bool busy = false;
+        portENTER_CRITICAL(&s_lock);
+        busy = ctx->dynamic.irq_processing;
+        portEXIT_CRITICAL(&s_lock);
+        if (!busy) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    if (ctx->backend_ctx && ctx->backend && ctx->backend->deinit) {
-        ctx->backend->deinit(ctx->backend_ctx);
-        ctx->backend_ctx = NULL;
+    /* Fail-safe: always stop driving local source VBUS on port teardown. */
+    usb_tcpm_set_vbus_source(ctx, false);
+
+    if (ctx->constant.backend_ctx && ctx->constant.backend && ctx->constant.backend->deinit) {
+        ctx->constant.backend->deinit(ctx->constant.backend_ctx);
     }
 
     free(ctx);
     return ESP_OK;
-}
-
-esp_err_t usb_tcpm_port_destroy(usb_tcpm_port_handle_t port_hdl)
-{
-    return typec_port_delete((typec_port_handle_t)port_hdl);
 }
 
 esp_err_t usb_tcpm_get_status(usb_tcpm_port_handle_t port_hdl, usb_tcpm_port_status_t *status)
@@ -688,10 +734,10 @@ esp_err_t usb_tcpm_get_status(usb_tcpm_port_handle_t port_hdl, usb_tcpm_port_sta
     }
     USB_TCPM_STATUS_LOCK(ctx);
     *status = (usb_tcpm_port_status_t) {
-        .attached = ctx->attached,
-        .cc2_active = ctx->cc2_active,
-        .rp_cur_ma = ctx->rp_ma,
-        .role = ctx->role,
+        .attached = ctx->mux_protected.attached,
+        .cc2_active = ctx->mux_protected.cc2_active,
+        .rp_current_ma = ctx->mux_protected.rp_current_ma,
+        .role = ctx->mux_protected.role,
     };
     USB_TCPM_STATUS_UNLOCK(ctx);
     return ESP_OK;

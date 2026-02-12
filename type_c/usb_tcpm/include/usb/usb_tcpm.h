@@ -23,6 +23,9 @@ struct typec_port;
  * Events are posted with:
  *  - base: USB_TCPM_EVENT
  *  - id: usb_tcpm_event_id_t
+ *
+ * Events are posted by the internal USB TCPM worker task using `esp_event_post()`
+ * (not from ISR context). Handlers run in the context of the default event loop task.
  */
 ESP_EVENT_DECLARE_BASE(USB_TCPM_EVENT);
 
@@ -40,10 +43,10 @@ typedef enum {
  */
 typedef enum {
     USB_TCPM_EVENT_SINK_ATTACHED = 0,   /**< payload: usb_tcpm_evt_attached_t */
-    USB_TCPM_EVENT_SINK_DETACHED,       /**< payload: NULL */
-    USB_TCPM_EVENT_SINK_RP_CURRENT_CHANGED,    /**< payload: usb_tcpm_evt_attached_t */
+    USB_TCPM_EVENT_SINK_DETACHED,       /**< payload: usb_tcpm_evt_detached_t */
+    USB_TCPM_EVENT_SINK_RP_CURRENT_CHANGED,    /**< Reserved (not emitted yet), payload: usb_tcpm_evt_attached_t */
     USB_TCPM_EVENT_SOURCE_ATTACHED,     /**< payload: usb_tcpm_evt_attached_t */
-    USB_TCPM_EVENT_SOURCE_DETACHED,     /**< payload: NULL */
+    USB_TCPM_EVENT_SOURCE_DETACHED,     /**< payload: usb_tcpm_evt_detached_t */
     USB_TCPM_EVENT_ERROR,               /**< payload: usb_tcpm_error_t (TBD) */
 } usb_tcpm_event_id_t;
 
@@ -57,20 +60,17 @@ typedef enum {
 } usb_tcpm_rp_current_t;
 
 /**
- * @brief Type-C library install configuration (reserved for future use).
- *
- * @note Currently no global tunables; reserved for future expansion.
+ * @brief Type-C library install configuration.
  */
 typedef struct {
-    uint32_t reserved; /**< Reserved for future use */
+    uint32_t task_stack; /**< Shared worker task stack size in bytes (0 = default). */
+    uint32_t task_prio;  /**< Shared worker task priority (0 = default). */
 } usb_tcpm_install_config_t;
 
 /**
  * @brief Type-C port configuration structure.
  */
 typedef struct {
-    uint32_t task_stack; /**< Task stack size in bytes (0 = default) */
-    uint32_t task_prio;  /**< Task priority (0 = default) */
     usb_tcpm_power_role_t default_power_role; /**< Default role at bring-up */
     usb_tcpm_rp_current_t rp_current; /**< Advertised Rp current when acting as Source/DFP */
     gpio_num_t src_vbus_gpio;        /**< Active-high VBUS control (GPIO_NUM_NC if not used)*/
@@ -88,8 +88,15 @@ typedef struct typec_port *usb_tcpm_port_handle_t;
 typedef struct {
     usb_tcpm_port_handle_t port;  /**< Port that generated the event */
     bool     cc2_active;              /**< true if CC2 is active, false = CC1 */
-    uint32_t rp_cur_ma;              /**< 0/500/1500/3000 mapped from BC_LVL */
+    uint32_t rp_current_ma;          /**< Advertised/detected Rp current in mA (0 if unknown). */
 } usb_tcpm_evt_attached_t;
+
+/**
+ * @brief Event payload for Type-C DETACHED event.
+ */
+typedef struct {
+    usb_tcpm_port_handle_t port; /**< Port that generated the event */
+} usb_tcpm_evt_detached_t;
 
 /**
  * @brief Type-C port status snapshot.
@@ -97,7 +104,7 @@ typedef struct {
 typedef struct {
     bool attached; /**< True if attached. */
     bool cc2_active; /**< True if CC2 is active, false = CC1. */
-    uint32_t rp_cur_ma; /**< 0/500/1500/3000 mapped from BC_LVL. */
+    uint32_t rp_current_ma; /**< Advertised/detected Rp current in mA (0 if unknown). */
     usb_tcpm_power_role_t role; /**< Current power role. */
 } usb_tcpm_port_status_t;
 
@@ -107,15 +114,17 @@ typedef struct {
  * @param[in] config Optional install configuration.
  * @return
  *      - ESP_OK on success
+ *      - ESP_ERR_NO_MEM if shared worker task creation fails
  *      - Other error codes from esp_event_loop_create_default()
  */
 esp_err_t usb_tcpm_install(const usb_tcpm_install_config_t *config);
 
 /**
- * @brief Uninstall the Type-C library (no-op; does not delete the default event loop).
+ * @brief Uninstall the Type-C library.
  *
  * @return
- *      - ESP_OK (no-op)
+ *      - ESP_OK on success
+ *      - ESP_ERR_INVALID_STATE if one or more ports are still active
  */
 esp_err_t usb_tcpm_uninstall(void);
 

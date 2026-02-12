@@ -15,6 +15,17 @@ extern "C" {
 #endif
 
 /**
+ * @brief FUSB302 7-bit I2C slave addresses.
+ *
+ * Use these values for @ref usb_tcpm_fusb302_config_t.i2c_addr_7b.
+ * Suffix `XYZ` corresponds to address bits `[2:0]`.
+ */
+#define USB_TCPM_FUSB302_I2C_ADDR_7B_010 (0x22) /**< 8-bit bus address: 0x44 (W) / 0x45 (R). */
+#define USB_TCPM_FUSB302_I2C_ADDR_7B_011 (0x23) /**< 8-bit bus address: 0x46 (W) / 0x47 (R). */
+#define USB_TCPM_FUSB302_I2C_ADDR_7B_100 (0x24) /**< 8-bit bus address: 0x48 (W) / 0x49 (R). */
+#define USB_TCPM_FUSB302_I2C_ADDR_7B_101 (0x25) /**< 8-bit bus address: 0x4A (W) / 0x4B (R). */
+
+/**
  * @brief Hardware configuration for FUSB302 backend.
  */
 typedef struct {
@@ -34,6 +45,7 @@ typedef struct {
  * @return
  *      - ESP_OK on success
  *      - ESP_ERR_INVALID_ARG if any argument is NULL or invalid
+ *      - ESP_ERR_INVALID_STATE if usb_tcpm_install() has not been called
  *      - ESP_ERR_NO_MEM if allocation fails
  *      - Other error codes from GPIO/I2C/backend initialization
  */

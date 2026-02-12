@@ -22,7 +22,7 @@ extern "C" {
 typedef struct {
     bool attached;        /**< Rd/Ra detected */
     bool cc2_active;      /**< true if CC2 is active line */
-    uint32_t rp_cur_ma;   /**< advertised current (0 if unknown) */
+    uint32_t rp_current_ma;   /**< advertised current (0 if unknown) */
 } husb320_cc_status_t;
 
 /**
@@ -39,67 +39,6 @@ typedef struct {
  * @brief Opaque device handle for HUSB320.
  */
 typedef struct husb320_dev husb320_dev_t;
-
-/**
- * @brief Initialize HUSB320 device.
- *
- * @param[in] hw Hardware configuration.
- * @param[out] out Pointer to device handle.
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if hw or out is NULL
- *      - Other error codes from device initialization
- */
-esp_err_t husb320_init(const husb320_hw_cfg_t *hw, husb320_dev_t **out);
-
-/**
- * @brief Deinitialize HUSB320 device.
- *
- * @param[in] dev Device handle.
- */
-void      husb320_deinit(husb320_dev_t *dev);
-
-/**
- * @brief Set power role (Rp/Rd) for HUSB320.
- *
- * @param[in] dev Device handle.
- * @param[in] role Power role.
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if dev is NULL or role is invalid
- */
-esp_err_t husb320_set_role(husb320_dev_t *dev, usb_tcpm_power_role_t role);
-
-/**
- * @brief GPIO ISR handler for HUSB320 (do NOT touch I2C here).
- *
- * @param[in] arg User argument.
- */
-void      husb320_isr_handler(void *arg);
-
-/**
- * @brief Service and drain/ack interrupts (called from Type-C task).
- *
- * @param[in] dev Device handle.
- * @param[out] had_any Set true if any IRQ was serviced.
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if dev or had_any is NULL
- *      - Other error codes from device access
- */
-esp_err_t husb320_service_irq(husb320_dev_t *dev, bool *had_any);
-
-/**
- * @brief Read current CC status (attach/orientation/Rp).
- *
- * @param[in] dev Device handle.
- * @param[out] st Pointer to status struct.
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_ARG if dev or st is NULL
- *      - Other error codes from device access
- */
-esp_err_t husb320_read_cc_status(husb320_dev_t *dev, husb320_cc_status_t *st);
 
 #ifdef __cplusplus
 }

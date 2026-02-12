@@ -9,6 +9,9 @@
 #include "unity_test_runner.h"
 #include "unity_test_utils_memory.h"
 
+extern void test_pd_fusb302_setup(void);
+extern void test_pd_fusb302_teardown(void);
+
 void app_main(void)
 {
     unity_utils_setup_heap_record(80);
@@ -20,10 +23,12 @@ void app_main(void)
 void setUp(void)
 {
     unity_utils_record_free_mem();
+    test_pd_fusb302_setup();
 }
 
 /* tearDown runs after every test */
 void tearDown(void)
 {
+    test_pd_fusb302_teardown();
     unity_utils_evaluate_leaks();
 }
