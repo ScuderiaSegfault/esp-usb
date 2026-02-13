@@ -79,12 +79,12 @@ static void usb_tcpm_port_list_add(typec_port_t *ctx)
 static void usb_tcpm_port_list_remove(typec_port_t *ctx)
 {
     portENTER_CRITICAL(&s_lock);
-    typec_port_t **pp = &s_ports;
-    while (*pp && *pp != ctx) {
-        pp = &(*pp)->dynamic.next;
+    typec_port_t **port_cursor = &s_ports;
+    while (*port_cursor && *port_cursor != ctx) {
+        port_cursor = &(*port_cursor)->dynamic.next;
     }
-    if (*pp == ctx) {
-        *pp = ctx->dynamic.next;
+    if (*port_cursor == ctx) {
+        *port_cursor = ctx->dynamic.next;
     }
     ctx->dynamic.next = NULL;
     portEXIT_CRITICAL(&s_lock);
@@ -115,15 +115,12 @@ static inline void usb_tcpm_emit_attached(const typec_port_t *ctx)
         return;
     }
 
-    esp_err_t err = esp_event_post(
-                        USB_TCPM_EVENT,
-                        event_id,
-                        &evt,
-                        sizeof(evt),
-                        portMAX_DELAY);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to post typec ATTACHED event: %s", esp_err_to_name(err));
-    }
+    esp_err_t err = esp_event_post(USB_TCPM_EVENT,
+                                   event_id,
+                                   &evt,
+                                   sizeof(evt),
+                                   portMAX_DELAY);
+    ESP_RETURN_VOID_ON_ERROR(err, TAG, "Failed to post typec ATTACHED event: %s", esp_err_to_name(err));
 }
 
 static inline void usb_tcpm_emit_detached(const typec_port_t *ctx)
@@ -141,15 +138,12 @@ static inline void usb_tcpm_emit_detached(const typec_port_t *ctx)
         return;
     }
 
-    esp_err_t err = esp_event_post(
-                        USB_TCPM_EVENT,
-                        event_id,
-                        &evt,
-                        sizeof(evt),
-                        portMAX_DELAY);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to post typec DETACHED event: %s", esp_err_to_name(err));
-    }
+    esp_err_t err = esp_event_post(USB_TCPM_EVENT,
+                                   event_id,
+                                   &evt,
+                                   sizeof(evt),
+                                   portMAX_DELAY);
+    ESP_RETURN_VOID_ON_ERROR(err, TAG, "Failed to post typec DETACHED event: %s", esp_err_to_name(err));
 }
 
 static inline void usb_tcpm_set_vbus_source(const typec_port_t *ctx, bool enable)
@@ -192,20 +186,16 @@ static inline void usb_tcpm_rearm_after_detach(typec_port_t *ctx, usb_tcpm_power
 {
     if (ctx->constant.policy_role == USB_TCPM_PWR_DRP) {
         esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, USB_TCPM_PWR_DRP);
-        if (err == ESP_OK) {
-            USB_TCPM_STATUS_LOCK(ctx);
-            ctx->mux_protected.role = USB_TCPM_PWR_DRP;
-            USB_TCPM_STATUS_UNLOCK(ctx);
-        } else {
-            ESP_LOGE(TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
-        }
+        ESP_RETURN_VOID_ON_ERROR(err, TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
+
+        USB_TCPM_STATUS_LOCK(ctx);
+        ctx->mux_protected.role = USB_TCPM_PWR_DRP;
+        USB_TCPM_STATUS_UNLOCK(ctx);
         return;
     }
 
     esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, rearm_role);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "set_role(%d rearm) failed: %s", (int)rearm_role, esp_err_to_name(err));
-    }
+    ESP_RETURN_VOID_ON_ERROR(err, TAG, "set_role(%d rearm) failed: %s", (int)rearm_role, esp_err_to_name(err));
 }
 
 /* Locking note:
@@ -401,7 +391,7 @@ static void IRAM_ATTR usb_tcpm_gpio_isr(void *arg)
     // Gate further edges until the task drains the device
     gpio_intr_disable(ctx->constant.gpio_int);
 
-    BaseType_t hp = pdFALSE;
+    BaseType_t higher_priority_task_woken = pdFALSE;
     TaskHandle_t task = NULL;
 
     portENTER_CRITICAL_ISR(&s_lock);
@@ -412,10 +402,10 @@ static void IRAM_ATTR usb_tcpm_gpio_isr(void *arg)
     portEXIT_CRITICAL_ISR(&s_lock);
 
     if (task) {
-        vTaskNotifyGiveFromISR(task, &hp);
+        vTaskNotifyGiveFromISR(task, &higher_priority_task_woken);
     }
 
-    if (hp) {
+    if (higher_priority_task_woken) {
         portYIELD_FROM_ISR();
     }
 }
@@ -486,8 +476,7 @@ esp_err_t usb_tcpm_install(const usb_tcpm_install_config_t *config)
     // Make sure the default event loop exists.
     esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Failed to create default event loop: %s", esp_err_to_name(err));
-        return err;
+        ESP_RETURN_ON_ERROR(err, TAG, "Failed to create default event loop: %s", esp_err_to_name(err));
     }
 
     portENTER_CRITICAL(&s_lock);
@@ -651,9 +640,8 @@ esp_err_t typec_port_new(const typec_port_backend_t *backend,
     ESP_GOTO_ON_ERROR(gpio_config(&gc), fail, TAG, "gpio_config");
 
     const esp_err_t isr_ret = gpio_install_isr_service(0);
-    if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
-        ret = isr_ret;
-        goto fail;
+    if (isr_ret != ESP_ERR_INVALID_STATE) {
+        ESP_GOTO_ON_ERROR(isr_ret, fail, TAG, "gpio_install_isr_service failed");
     }
     ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctx->constant.gpio_int, usb_tcpm_gpio_isr, ctx), fail, TAG, "gpio_isr_add");
 
