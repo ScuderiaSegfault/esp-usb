@@ -115,11 +115,11 @@ static inline void usb_tcpm_emit_attached(const typec_port_t *ctx)
         return;
     }
 
-    esp_err_t err = esp_event_post(USB_TCPM_EVENT,
-                                   event_id,
-                                   &evt,
-                                   sizeof(evt),
-                                   portMAX_DELAY);
+    const esp_err_t err = esp_event_post(USB_TCPM_EVENT,
+                                         event_id,
+                                         &evt,
+                                         sizeof(evt),
+                                         portMAX_DELAY);
     ESP_RETURN_VOID_ON_ERROR(err, TAG, "Failed to post typec ATTACHED event: %s", esp_err_to_name(err));
 }
 
@@ -138,11 +138,11 @@ static inline void usb_tcpm_emit_detached(const typec_port_t *ctx)
         return;
     }
 
-    esp_err_t err = esp_event_post(USB_TCPM_EVENT,
-                                   event_id,
-                                   &evt,
-                                   sizeof(evt),
-                                   portMAX_DELAY);
+    const esp_err_t err = esp_event_post(USB_TCPM_EVENT,
+                                         event_id,
+                                         &evt,
+                                         sizeof(evt),
+                                         portMAX_DELAY);
     ESP_RETURN_VOID_ON_ERROR(err, TAG, "Failed to post typec DETACHED event: %s", esp_err_to_name(err));
 }
 
@@ -185,7 +185,7 @@ static inline void usb_tcpm_set_sink_pending_attach(typec_port_t *ctx,
 static inline void usb_tcpm_rearm_after_detach(typec_port_t *ctx, usb_tcpm_power_role_t rearm_role)
 {
     if (ctx->constant.policy_role == USB_TCPM_PWR_DRP) {
-        esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, USB_TCPM_PWR_DRP);
+        const esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, USB_TCPM_PWR_DRP);
         ESP_RETURN_VOID_ON_ERROR(err, TAG, "set_role(DRP) failed: %s", esp_err_to_name(err));
 
         USB_TCPM_STATUS_LOCK(ctx);
@@ -194,7 +194,7 @@ static inline void usb_tcpm_rearm_after_detach(typec_port_t *ctx, usb_tcpm_power
         return;
     }
 
-    esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, rearm_role);
+    const esp_err_t err = ctx->constant.backend->set_role(ctx->constant.backend_ctx, rearm_role);
     ESP_RETURN_VOID_ON_ERROR(err, TAG, "set_role(%d rearm) failed: %s", (int)rearm_role, esp_err_to_name(err));
 }
 
@@ -266,8 +266,8 @@ static void usb_tcpm_handle_events(typec_port_t *ctx, typec_evt_mask_t ev)
     }
 
     if (ctx->mux_protected.role == USB_TCPM_PWR_SOURCE) {
-        bool attached = ctx->mux_protected.attached;
-        typec_evt_mask_t required_ev = attached ? TYPEC_EVT_CC : TYPEC_EVT_TOG;
+        const bool attached = ctx->mux_protected.attached;
+        const typec_evt_mask_t required_ev = attached ? TYPEC_EVT_CC : TYPEC_EVT_TOG;
         if (!(ev & required_ev)) {
             return;
         }
@@ -339,9 +339,9 @@ static void usb_tcpm_handle_events(typec_port_t *ctx, typec_evt_mask_t ev)
             return;
         }
 
-        bool attached = ctx->mux_protected.attached;
+        const bool attached = ctx->mux_protected.attached;
         /* While attached, process VBUS for detach; CC can be used to track rp_current_ma updates. */
-        typec_evt_mask_t required_ev = attached ? (TYPEC_EVT_VBUS | TYPEC_EVT_CC) : TYPEC_EVT_TOG;
+        const typec_evt_mask_t required_ev = attached ? (TYPEC_EVT_VBUS | TYPEC_EVT_CC) : TYPEC_EVT_TOG;
         if (!(ev & required_ev)) {
             return;
         }
@@ -437,7 +437,7 @@ static void usb_tcpm_task(void *arg)
 
             typec_evt_mask_t ev = 0;
 
-            esp_err_t irq_err = ctx->constant.backend->service_irq(ctx->constant.backend_ctx, &ev);
+            const esp_err_t irq_err = ctx->constant.backend->service_irq(ctx->constant.backend_ctx, &ev);
             if (irq_err != ESP_OK) {
                 ESP_LOGE(TAG, "service_irq failed: %s", esp_err_to_name(irq_err));
             } else {
@@ -474,7 +474,7 @@ static void usb_tcpm_task(void *arg)
 esp_err_t usb_tcpm_install(const usb_tcpm_install_config_t *config)
 {
     // Make sure the default event loop exists.
-    esp_err_t err = esp_event_loop_create_default();
+    const esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_RETURN_ON_ERROR(err, TAG, "Failed to create default event loop: %s", esp_err_to_name(err));
     }
@@ -523,7 +523,7 @@ esp_err_t usb_tcpm_uninstall(void)
         ESP_LOGE(TAG, "Cannot uninstall while ports are active");
         return ESP_ERR_INVALID_STATE;
     }
-    TaskHandle_t task = s_task;
+    const TaskHandle_t task = s_task;
     s_task = NULL;
     portEXIT_CRITICAL(&s_lock);
 

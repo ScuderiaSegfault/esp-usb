@@ -32,8 +32,8 @@ static void on_usb_tcpm_event(void *handler_arg, esp_event_base_t base, int32_t 
     switch (id) {
     case USB_TCPM_EVENT_SINK_ATTACHED:
     case USB_TCPM_EVENT_SOURCE_ATTACHED: {
-        const usb_tcpm_evt_attached_t *attached_event = (const usb_tcpm_evt_attached_t *)event_data;
-        const char *role = (id == USB_TCPM_EVENT_SOURCE_ATTACHED) ? "SRC" : "SNK";
+        const usb_tcpm_evt_attached_t *const attached_event = (const usb_tcpm_evt_attached_t *)event_data;
+        const char *const role = (id == USB_TCPM_EVENT_SOURCE_ATTACHED) ? "SRC" : "SNK";
         const uint32_t rp_current_ma = attached_event ? attached_event->rp_current_ma : 0;
         const bool cc2_active = attached_event ? attached_event->cc2_active : false;
         const void *port_handle = attached_event ? (void *)attached_event->port : NULL;
@@ -42,8 +42,8 @@ static void on_usb_tcpm_event(void *handler_arg, esp_event_base_t base, int32_t 
     }
     case USB_TCPM_EVENT_SINK_DETACHED:
     case USB_TCPM_EVENT_SOURCE_DETACHED: {
-        const usb_tcpm_evt_detached_t *detached_event = (const usb_tcpm_evt_detached_t *)event_data;
-        const char *role = (id == USB_TCPM_EVENT_SOURCE_DETACHED) ? "SRC" : "SNK";
+        const usb_tcpm_evt_detached_t *const detached_event = (const usb_tcpm_evt_detached_t *)event_data;
+        const char *const role = (id == USB_TCPM_EVENT_SOURCE_DETACHED) ? "SRC" : "SNK";
         ESP_LOGI(TAG, "%s DETACHED: port=%p", role, detached_event ? (void *)detached_event->port : NULL);
         break;
     }

@@ -235,7 +235,7 @@ static inline uint32_t bclvl_to_ma(uint8_t bclvl)
 // Write 8-bit value to a FUSB302 register via I2C.
 static inline esp_err_t i2c_wr8(i2c_master_dev_handle_t device, uint8_t reg, uint8_t val)
 {
-    uint8_t buf[2] = { reg, val };
+    const uint8_t buf[2] = { reg, val };
     return i2c_master_transmit(device, buf, sizeof(buf), 100 /*ms*/);
 }
 
@@ -245,7 +245,7 @@ static inline esp_err_t i2c_rd8(i2c_master_dev_handle_t device, uint8_t reg, uin
     if (!val) {
         return ESP_ERR_INVALID_ARG;
     }
-    ESP_RETURN_ON_ERROR(i2c_master_transmit(device, &reg, 1, 100), TAG, "i2c tx reg addr failed");
+    ESP_RETURN_ON_ERROR(i2c_master_transmit(device, &reg, 1, 100), TAG, "transmit register address");
     return i2c_master_receive(device, val, 1, 100);
 }
 
@@ -255,7 +255,7 @@ static esp_err_t fusb302_set_host_cur(const fusb302_dev_t *device, uint8_t host_
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     uint8_t ctl0 = 0;
 
     ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL0, &ctl0), TAG, "read CONTROL0");
@@ -269,24 +269,24 @@ static esp_err_t fusb302_toggle_disable(const fusb302_dev_t *device)
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     uint8_t ctl2 = 0;
 
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL2, &ctl2), TAG, "rd CONTROL2");
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL2, &ctl2), TAG, "read CONTROL2");
     if (ctl2 & CTL2_TOGGLE) {
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, ctl2 & ~CTL2_TOGGLE), TAG, "toggle=0");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, ctl2 & ~CTL2_TOGGLE), TAG, "disable toggle");
     }
     return ESP_OK;
 }
 
 static esp_err_t fusb302_toggle_enable(const fusb302_dev_t *device)
 {
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     uint8_t ctl2;
 
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL2, &ctl2), TAG, "rd CONTROL2");
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL2, &ctl2), TAG, "read CONTROL2");
 
-    uint8_t base = ctl2 & ~CTL2_TOGGLE;
+    const uint8_t base = ctl2 & ~CTL2_TOGGLE;
 
     // Clear any latched toggle-related causes
     uint8_t tmp;
@@ -295,9 +295,9 @@ static esp_err_t fusb302_toggle_enable(const fusb302_dev_t *device)
     (void)i2c_rd8(i2c_dev, REG_INTERRUPTB, &tmp);
 
     // Force a clean 0 -> 1 edge
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, base), TAG, "toggle=0");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, base), TAG, "disable toggle");
     esp_rom_delay_us(50);
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, base | CTL2_TOGGLE), TAG, "toggle=1");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, base | CTL2_TOGGLE), TAG, "enable toggle");
 
     return ESP_OK;
 }
@@ -308,21 +308,21 @@ static esp_err_t fusb302_apply_polarity(const fusb302_dev_t *device, bool cc2_ac
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
 
     if (is_source) {
         uint8_t sw1 = 0;
-        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES1, &sw1), TAG, "rd SW1");
+        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES1, &sw1), TAG, "read SWITCHES1");
         sw1 = (sw1 & ~(SW1_TXCC1_EN | SW1_TXCC2_EN)) | SW1_POWERROLE |
               (cc2_active ? SW1_TXCC2_EN : SW1_TXCC1_EN);
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES1, sw1), TAG, "wr SW1 TXCC");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES1, sw1), TAG, "write SWITCHES1 TXCC");
     }
 
     uint8_t sw0 = 0;
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES0, &sw0), TAG, "rd SW0");
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES0, &sw0), TAG, "read SWITCHES0");
     sw0 = (sw0 & ~(SW0_MEAS_CC1 | SW0_MEAS_CC2)) |
           (cc2_active ? SW0_MEAS_CC2 : SW0_MEAS_CC1);
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES0, sw0), TAG, "wr SW0 MEAS");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES0, sw0), TAG, "write SWITCHES0 MEAS");
     esp_rom_delay_us(50);
 
     return ESP_OK;
@@ -337,7 +337,7 @@ static esp_err_t fusb302_commit_attach(const fusb302_dev_t *device, bool cc2_act
     }
 
     /* Stop autonomous toggle before committing orientation/role. */
-    ESP_RETURN_ON_ERROR(fusb302_toggle_disable(device), TAG, "toggle=0");
+    ESP_RETURN_ON_ERROR(fusb302_toggle_disable(device), TAG, "disable toggle");
     ESP_RETURN_ON_ERROR(fusb302_apply_polarity(device, cc2_active, is_source), TAG, "apply polarity");
 
     if (is_source) {
@@ -399,7 +399,7 @@ static esp_err_t fusb302_deinit(fusb302_dev_t *device)
     if (!device) {
         return ESP_ERR_INVALID_ARG;
     }
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
 
     ESP_GOTO_ON_ERROR(fusb302_enable_irq(device, false), fail, TAG, "disable irq");
     ESP_GOTO_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES0, 0x00), fail, TAG, "SWITCHES0 Hi-Z");
@@ -417,31 +417,31 @@ static esp_err_t fusb302_set_role(fusb302_dev_t *device, usb_tcpm_power_role_t r
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     uint8_t value;
 
     switch (role) {
     case USB_TCPM_PWR_SINK: {
         uint8_t prev_status1a = 0;
         uint8_t prev_togss = 0;
-        bool from_drp = (device->role == USB_TCPM_PWR_DRP);
+        const bool from_drp = (device->role == USB_TCPM_PWR_DRP);
 
         if (from_drp) {
             (void)i2c_rd8(i2c_dev, REG_STATUS1A, &prev_status1a);
             prev_togss = (prev_status1a >> ST1A_TOGSS_SHIFT) & 0x07;
         }
 
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, CTL2_MODE_UFP), TAG, "set UFP");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, CTL2_MODE_UFP), TAG, "set UFP mode");
 
         /* Rd on both CC pins */
         ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES0, SW0_CC1_PD_EN | SW0_CC2_PD_EN),
                             TAG, "SWITCHES0 Rd");
 
-        bool already_snk = from_drp &&
-                           (prev_togss == ST1A_TOGSS_SNK1 || prev_togss == ST1A_TOGSS_SNK2);
+        const bool already_snk = from_drp &&
+                                 (prev_togss == ST1A_TOGSS_SNK1 || prev_togss == ST1A_TOGSS_SNK2);
         if (!already_snk) {
             /* Start/ensure toggle engine running in UFP mode */
-            ESP_RETURN_ON_ERROR(fusb302_toggle_enable(device), TAG, "toggle arm (UFP)");
+            ESP_RETURN_ON_ERROR(fusb302_toggle_enable(device), TAG, "enable toggle (UFP)");
         }
 
         ESP_LOGI(TAG, "FUSB302 set as Sink (UFP+TOGGLE)");
@@ -451,17 +451,17 @@ static esp_err_t fusb302_set_role(fusb302_dev_t *device, usb_tcpm_power_role_t r
     case USB_TCPM_PWR_SOURCE: {
         uint8_t prev_status1a = 0;
         uint8_t prev_togss = 0;
-        bool from_drp = (device->role == USB_TCPM_PWR_DRP);
-        bool already_src = false;
+        const bool from_drp = (device->role == USB_TCPM_PWR_DRP);
 
         if (from_drp) {
             (void)i2c_rd8(i2c_dev, REG_STATUS1A, &prev_status1a);
             prev_togss = (prev_status1a >> 3) & 0x07;
-            already_src = (prev_togss == ST1A_TOGSS_SRC1 || prev_togss == ST1A_TOGSS_SRC2);
         }
+        const bool already_src = from_drp &&
+                                 (prev_togss == ST1A_TOGSS_SRC1 || prev_togss == ST1A_TOGSS_SRC2);
 
         // Set DFP mode WITHOUT toggle first
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, CTL2_MODE_DFP), TAG, "set DFP");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL2, CTL2_MODE_DFP), TAG, "set DFP mode");
 
         /* Rp on both CC pins, clear any Rd leftover from sink */
         ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES0, SW0_CC1_PU_EN | SW0_CC2_PU_EN),
@@ -477,13 +477,13 @@ static esp_err_t fusb302_set_role(fusb302_dev_t *device, usb_tcpm_power_role_t r
 
         /* POWERROLE=1, TXCC disabled until polarity is applied */
         uint8_t sw1 = 0;
-        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES1, &sw1), TAG, "rd SW1");
+        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_SWITCHES1, &sw1), TAG, "read SWITCHES1");
         sw1 = (sw1 & ~(SW1_TXCC1_EN | SW1_TXCC2_EN)) | SW1_POWERROLE;
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES1, sw1), TAG, "wr SW1 role");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_SWITCHES1, sw1), TAG, "write SWITCHES1 role");
 
         if (!already_src) {
             // Not already attached: arm toggle normally
-            ESP_RETURN_ON_ERROR(fusb302_toggle_enable(device), TAG, "toggle arm");
+            ESP_RETURN_ON_ERROR(fusb302_toggle_enable(device), TAG, "enable toggle");
         }
 
         ESP_LOGI(TAG, "FUSB302 set as Source (DFP+TOGGLE)");
@@ -542,37 +542,37 @@ static esp_err_t fusb302_service_irq(const fusb302_dev_t *device,
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     *events = 0;
 
     // Drain latched causes; exit when no causes AND pin is high
     for (int read_idx = 0; read_idx < MAX_INT_READS; ++read_idx) {
-        uint8_t interrupt_reg = 0;
-        uint8_t interrupt_a_reg = 0;
-        uint8_t interrupt_b_reg = 0;
+        uint8_t intr_reg = 0;
+        uint8_t intr_a_reg = 0;
+        uint8_t intr_b_reg = 0;
 
         // Read-to-clear
-        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_INTERRUPT, &interrupt_reg), TAG, "rd INT");
-        (void)i2c_rd8(i2c_dev, REG_INTERRUPTA, &interrupt_a_reg);
-        (void)i2c_rd8(i2c_dev, REG_INTERRUPTB, &interrupt_b_reg);
+        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_INTERRUPT, &intr_reg), TAG, "read INTERRUPT");
+        (void)i2c_rd8(i2c_dev, REG_INTERRUPTA, &intr_a_reg);
+        (void)i2c_rd8(i2c_dev, REG_INTERRUPTB, &intr_b_reg);
 
-        if (interrupt_reg & INT_COMP_CHNG) {
+        if (intr_reg & INT_COMP_CHNG) {
             *events |= TYPEC_EVT_CC;
         }
-        if (interrupt_a_reg & INTA_TOG_DONE) {
+        if (intr_a_reg & INTA_TOG_DONE) {
             *events |= TYPEC_EVT_TOG;
         }
-        if (interrupt_reg & INT_VBUSOK) {
+        if (intr_reg & INT_VBUSOK) {
             *events |= TYPEC_EVT_VBUS;
         }
-        if (interrupt_b_reg & INTB_RX_SOP) {
+        if (intr_b_reg & INTB_RX_SOP) {
             *events |= TYPEC_EVT_RX;
         }
 
         ESP_LOGD(TAG, "IRQ: INT=0x%02x INTA=0x%02x INTB=0x%02x -> events=0x%02x",
-                 interrupt_reg, interrupt_a_reg, interrupt_b_reg, *events);
+                 intr_reg, intr_a_reg, intr_b_reg, *events);
         // Done if nothing latched AND INT pin is high (deasserted)
-        if ((interrupt_reg | interrupt_a_reg | interrupt_b_reg) == 0 && gpio_get_level(device->hw.gpio_int) == 1) {
+        if ((intr_reg | intr_a_reg | intr_b_reg) == 0 && gpio_get_level(device->hw.gpio_int) == 1) {
             break;
         }
 
@@ -588,24 +588,24 @@ static esp_err_t fusb302_enable_irq(const fusb302_dev_t *device, bool enable)
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     uint8_t control0 = 0;
 
     if (!enable) {
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASK,  0xFF), TAG, "mask INT");
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKA, 0xFF), TAG, "mask INTA");
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKB, 0xFF), TAG, "mask INTB");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASK,  0xFF), TAG, "mask INTERRUPT");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKA, 0xFF), TAG, "mask INTERRUPTA");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKB, 0xFF), TAG, "mask INTERRUPTB");
 
-        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL0, &control0), TAG, "rd ctl0");
+        ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL0, &control0), TAG, "read CONTROL0");
         control0 |= CTL0_INT_MASK;
-        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL0, control0), TAG, "wr ctl0");
+        ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL0, control0), TAG, "write CONTROL0");
         return ESP_OK;
     }
 
     // INT pin enabled: CONTROL0.INT_MASK = 0
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL0, &control0), TAG, "rd ctl0");
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_CONTROL0, &control0), TAG, "read CONTROL0");
     control0 &= ~CTL0_INT_MASK;
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL0, control0), TAG, "wr ctl0");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_CONTROL0, control0), TAG, "write CONTROL0");
 
     // Clear any latched interrupts (read-to-clear)
     uint8_t tmp;
@@ -618,17 +618,17 @@ static esp_err_t fusb302_enable_irq(const fusb302_dev_t *device, bool enable)
     mask &= ~INT_VBUSOK;        // sink attach/detach, useful globally
     mask &= ~INT_COMP_CHNG;     // source detach (after MEAS points to active CC)
 
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASK, mask), TAG, "wr MASK");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASK, mask), TAG, "write MASK");
 
     // REG_MASKA: TOG_DONE for toggle attach/orientation
     uint8_t maska = 0xFF;
     maska &= ~INTA_TOG_DONE;
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKA, maska), TAG, "wr MASKA");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKA, maska), TAG, "write MASKA");
 
     // REG_MASKB: RX_SOP when RX handling is enabled
     uint8_t maskb = 0xFF;
     maskb &= ~INTB_RX_SOP;
-    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKB, maskb), TAG, "wr MASKB");
+    ESP_RETURN_ON_ERROR(i2c_wr8(i2c_dev, REG_MASKB, maskb), TAG, "write MASKB");
 
     return ESP_OK;
 }
@@ -639,7 +639,7 @@ static esp_err_t fusb302_get_status(const fusb302_dev_t *device, typec_cc_status
         return ESP_ERR_INVALID_ARG;
     }
 
-    i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
+    const i2c_master_dev_handle_t i2c_dev = device->hw.i2c_dev;
     memset(status, 0, sizeof(*status));
 
     status->tog_result = TYPEC_TOG_RESULT_NONE;
@@ -647,11 +647,11 @@ static esp_err_t fusb302_get_status(const fusb302_dev_t *device, typec_cc_status
     uint8_t status0 = 0;
     uint8_t status1a = 0;
 
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS1A, &status1a), TAG, "rd STATUS1A");
-    uint8_t togss = (status1a >> ST1A_TOGSS_SHIFT) & 0x07;
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS1A, &status1a), TAG, "read STATUS1A");
+    const uint8_t togss = (status1a >> ST1A_TOGSS_SHIFT) & 0x07;
 
-    bool src_att = (togss == ST1A_TOGSS_SRC1) || (togss == ST1A_TOGSS_SRC2);
-    bool snk_att = (togss == ST1A_TOGSS_SNK1) || (togss == ST1A_TOGSS_SNK2);
+    const bool src_att = (togss == ST1A_TOGSS_SRC1) || (togss == ST1A_TOGSS_SRC2);
+    const bool snk_att = (togss == ST1A_TOGSS_SNK1) || (togss == ST1A_TOGSS_SNK2);
 
     if (src_att) {
         status->tog_result = TYPEC_TOG_RESULT_SRC;
@@ -662,14 +662,14 @@ static esp_err_t fusb302_get_status(const fusb302_dev_t *device, typec_cc_status
     status->attached = src_att || snk_att;
     status->cc2_active = (togss == ST1A_TOGSS_SRC2) || (togss == ST1A_TOGSS_SNK2);
 
-    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS0, &status0), TAG, "rd STATUS0");
+    ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS0, &status0), TAG, "read STATUS0");
     status->vbus_ok = (status0 & ST0_VBUSOK) != 0;
 
     if (device->role == USB_TCPM_PWR_SINK) {
         uint8_t bclvl = (status0 & ST0_BC_LVL_MASK);
         if (status->attached && status->vbus_ok) {
             esp_rom_delay_us(1000);
-            ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS0, &status0), TAG, "rd STATUS0 retry");
+            ESP_RETURN_ON_ERROR(i2c_rd8(i2c_dev, REG_STATUS0, &status0), TAG, "read STATUS0 retry");
             status->vbus_ok = (status0 & ST0_VBUSOK) != 0;
             bclvl = (status0 & ST0_BC_LVL_MASK);
         }
@@ -684,7 +684,7 @@ static esp_err_t fusb302_get_status(const fusb302_dev_t *device, typec_cc_status
 
     if (device->role == USB_TCPM_PWR_SOURCE) {
         /* COMP=0 => below MDAC => Rd present */
-        bool rd_present = ((status0 & ST0_COMP) == 0);
+        const bool rd_present = ((status0 & ST0_COMP) == 0);
         status->attached = rd_present;
     }
 
@@ -710,7 +710,7 @@ static esp_err_t fusb302_backend_init(void *ctx, const usb_tcpm_port_config_t *c
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(port->hw_cfg.i2c_bus, &dev_cfg, &port->i2c_dev),
                         TAG, "fusb add failed");
 
-    fusb302_hw_cfg_t hw = {
+    const fusb302_hw_cfg_t hw = {
         .i2c_dev   = port->i2c_dev,
         .gpio_int  = port->hw_cfg.gpio_int,
         .rp_current = cfg->rp_current,
