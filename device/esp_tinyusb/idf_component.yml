@@ -11,5 +11,7 @@ targets:
 dependencies:
   idf: '>=5.0' # IDF 4.x contains TinyUSB as submodule
   tinyusb:
-    version: '>=0.17.0~2' # 0.17.0~2 is the first version that supports deinit
+    git: "https://github.com/ScuderiaSegfault/tinyusb.git"
+    path: .
+    version: "v0.19.0-t2v"
     public: true
